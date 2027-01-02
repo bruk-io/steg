@@ -7,6 +7,7 @@ use steg_sdk::{ApiError, ErrorCode};
 use super::tabs_scroll::{FRAME, JUST_GOING_ON, PAUSE, report_the_wheel, target};
 use super::*;
 use crate::bar_setting::{self, BarPosition};
+use crate::rename::Thing;
 use crate::side_bar::{self, Row};
 
 impl Shown<'_> {
@@ -187,25 +188,33 @@ fn a_later_window_still_connecting_has_the_side_bar(cx: &mut TestAppContext) {
     );
 }
 
-/// The side bar has no name field yet (R20), and one out of sight would take every key.
+/// R20: an open field goes with its name to the side bar, and "Session: Rename" opens one there.
 #[gpui::test]
-fn no_name_field_is_open_with_the_side_bar(cx: &mut TestAppContext) {
+fn a_name_field_stays_open_and_opens_with_the_side_bar(cx: &mut TestAppContext) {
     let mut shown = Shown::new(cx);
     shown.with(|window, _, cx| {
         window.open_rename();
         cx.notify();
     });
-    assert!(shown.drawn_at("name-field").is_some());
     shown.bar_is("side");
-    // The rest of the name being typed runs nowhere, until Escape.
+    let field = shown.drawn_at("name-field").expect("the field");
+    let tab = shown.drawn_at("side-tab-1").expect("its tab");
+    assert!(tab.contains(&field.center()), "{field:?} in {tab:?}");
+    // It still takes every key, until Escape.
     shown.press("x", false);
     shown.assert_nothing_reached_a_pane();
     shown.press("escape", false);
     shown.let_go("escape");
+    assert_eq!(shown.drawn_at("name-field"), None);
     shown.assert_the_next_key_reaches_the_pane();
 
-    shown.with(|window, _, _| window.open_session_rename());
-    shown.assert_the_next_key_reaches_the_pane();
+    shown.with(|window, _, cx| {
+        window.open_session_rename();
+        cx.notify();
+    });
+    let field = shown.drawn_at("name-field").expect("the field");
+    let row = shown.drawn_at("side-session-1").expect("the open session");
+    assert!(row.contains(&field.center()), "{field:?} in {row:?}");
 }
 
 impl Shown<'_> {
@@ -576,10 +585,6 @@ fn each_session_and_tab_key_does_the_same_with_either_bar(cx: &mut TestAppContex
         assert_eq!(side, top, "{key}");
     }
     for row in rows {
-        // "Session: Rename" opens a field, which the side bar has from task 08.
-        if row == "session: rename" {
-            continue;
-        }
         let [top, side] = ["top", "side"].map(|bar| {
             let mut shown = Shown::new(cx);
             shown.bar_is(bar);
@@ -1020,7 +1025,8 @@ fn a_tab_closed_while_its_row_is_pressed_does_not_stop_the_next_drag(cx: &mut Te
 }
 
 /// R10: the first click brings a cut row into view, with its close button or its name under the
-/// pointer. The side bar has no name field until task 08, so the second click opens nothing.
+/// pointer. The second click renames the tab if it is on the name (R20), and opens nothing on the
+/// button.
 #[gpui::test]
 fn a_double_click_on_a_cut_row_closes_nothing(cx: &mut TestAppContext) {
     for on_close in [true, false] {
@@ -1051,7 +1057,12 @@ fn a_double_click_on_a_cut_row_closes_nothing(cx: &mut TestAppContext) {
             !sent.contains(&"tab.close".to_owned()),
             "{on_close}: {sent:?}"
         );
-        assert!(shown.with(|window, _, _| window.renaming.is_closed()));
+        let named = (!on_close).then(|| Thing::Tab {
+            session: session(1),
+            tab: TabId::from_raw(12),
+        });
+        let open = shown.with(|window, _, _| window.renaming.thing());
+        assert_eq!(open, named, "{on_close}");
     }
 }
 

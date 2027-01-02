@@ -183,12 +183,22 @@ impl AppWindow {
         }
     }
 
+    /// A press on the name in the open session's row of the side bar: the second of a double
+    /// click opens the field on it.
+    pub(super) fn press_on_row_name(
+        &mut self,
+        session: steg_sdk::SessionId,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.strip.press_on_row_name(session, click_count) {
+            self.minding_composition(|this| this.open_field(Asked::Session));
+            cx.notify();
+        }
+    }
+
     /// Opens the field on what is `asked`. Returns whether it did.
     fn open_field(&mut self, asked: Asked) -> bool {
-        // The side bar has no field yet, and one out of sight would take every key.
-        if self.bar() == BarPosition::Side {
-            return false;
-        }
         let Some((thing, name)) = self.phase.start_rename(asked) else {
             return false;
         };

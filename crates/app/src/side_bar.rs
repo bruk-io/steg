@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, FocusHandle, IntoElement, Pixels, Point, ScrollEvent,
-    Size, Window, div, point, prelude::*, px, size,
+    AnyElement, App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseDownEvent, Pixels, Point,
+    ScrollEvent, Size, Window, div, point, prelude::*, px, size,
 };
 use steg_sdk::{PaneId, PaneRecord, SessionId, SessionRecord, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
@@ -22,6 +22,8 @@ use steg_ui::organisms::bar;
 
 use crate::bar_setting::BarPosition;
 use crate::pointer::{Pointer, PointerChange, watched};
+use crate::rename::Thing;
+use crate::tabs::NameEdit;
 use crate::tooltip::{self, Places};
 use crate::{sessions, tabs};
 
@@ -82,13 +84,18 @@ fn rows_height(count: usize) -> Pixels {
     foundations::NAV_SIDE.row_height * count + gaps
 }
 
+/// How wide a row is: the bar less its padding at each side.
+fn row_width() -> Pixels {
+    foundations::NAV_SIDE.width - foundations::SPACE[4] * 2.0
+}
+
 /// The part of a window of size `viewport`, in full screen or not, that the rows are seen in.
 fn rows_place(viewport: Size<Pixels>, is_full_screen: bool) -> Bounds<Pixels> {
     let start = point(
         foundations::SPACE[4],
         bar::side_above_rows(is_full_screen),
     );
-    let width = foundations::NAV_SIDE.width - foundations::SPACE[4] * 2.0;
+    let width = row_width();
     let height = viewport.height - start.y - bar::SIDE_BELOW_ROWS;
     Bounds::new(start, size(width, height.max(px(0.0))))
 }
@@ -107,6 +114,8 @@ pub(crate) struct Column {
     most: Pixels,
     /// The tab it was last brought to.
     brought: Option<Shown>,
+    /// The row that had the name field when the rows were last laid.
+    named: Option<tabs::Spot>,
     /// The part of the window the rows were last seen in.
     seen: Bounds<Pixels>,
     /// What each row drawn there was.
@@ -143,10 +152,31 @@ impl Column {
         self.move_to(to);
     }
 
+    /// Takes in which row has the name field, and brings that whole into view by the shortest way
+    /// when it has just got it, or the pointer is not over the bar.
+    fn settle_named(&mut self, named: Option<tabs::Spot>, room: Pixels, is_over: bool) {
+        let is_new = std::mem::replace(&mut self.named, named) != named;
+        let place = named.and_then(|named| self.laid.iter().position(|spot| *spot == named));
+        if let Some(place) = place
+            && (is_new || !is_over)
+        {
+            let end = rows_height(place + 1);
+            let to = self
+                .scrolled
+                .max(end - room)
+                .min(end - foundations::NAV_SIDE.row_height);
+            self.move_to(to);
+        }
+    }
+
     /// Takes in what is about to be drawn in a window of size `viewport`, in full screen or not,
-    /// with the session `open`.
+    /// with the session `open` and the name field on the row `named`.
     /// Once the rows have moved, the pointer at `pointer_at`, which is over the bar with nothing
     /// covering it, is on the row that came under it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what is drawn, in what room, and where the pointer and the name field are"
+    )]
     pub(crate) fn lay(
         &mut self,
         rows: &[Row],
@@ -156,6 +186,7 @@ impl Column {
         is_over: bool,
         pointer: &mut Pointer<tabs::Spot>,
         pointer_at: Option<Point<Pixels>>,
+        named: Option<&Thing>,
     ) {
         self.seen = rows_place(viewport, is_full_screen);
         self.laid = rows
@@ -171,7 +202,14 @@ impl Column {
             } => Some(((open, *id), place)),
             Row::Tab { .. } | Row::Session { .. } => None,
         });
+        let named = named.map(|thing| match *thing {
+            Thing::Tab { tab, .. } => tabs::Spot::Tab(tab),
+            Thing::Session(session) => tabs::Spot::Session(session),
+        });
+        // The row with the field is kept in view, and not the shown tab's.
+        let shown = shown.filter(|_| named.is_none());
         self.settle(rows.len(), self.seen.size.height, shown, is_over);
+        self.settle_named(named, self.seen.size.height, is_over);
         // GPUI finds this out by itself only while the pointer was used last, and not the
         // keyboard. A scroll has moved the rows before they are laid here.
         if std::mem::replace(&mut self.drawn, self.scrolled) != self.scrolled {
@@ -238,15 +276,18 @@ fn tab_look(
 /// While the window is not connected it has no buttons, as the top strip has none, and their
 /// places are kept. With `is_movable` there is a button that moves the bar to the top. Every
 /// button drawn notes its place in `places`, for its tooltip. `motion` is asked how each ring
-/// drawn moves.
+/// drawn moves. The field of `renaming` is drawn in place of the name it is on, in the open
+/// session's row or a tab's; `on_session_name_press` and `on_name_press` hear of the left button
+/// going down on those names.
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the bar shows, how it moves, and the three things it reports"
+    reason = "what the bar shows, how it moves, and the five things it reports"
 )]
-pub(crate) fn render<C, P>(
+pub(crate) fn render<C, N, S, P>(
     strip: gpui::Div,
     rows: Vec<Row>,
     column: &Column,
+    mut renaming: Option<NameEdit<'_>>,
     is_connected: bool,
     is_movable: bool,
     is_full_screen: bool,
@@ -256,24 +297,45 @@ pub(crate) fn render<C, P>(
     theme: &Theme,
     motion: impl Fn(PaneId, Status) -> Motion,
     on_click: impl Fn(tabs::Click) -> C,
+    on_name_press: impl Fn(TabId) -> N,
+    on_session_name_press: impl Fn(SessionId) -> S,
     on_pointer: impl Fn(tabs::Spot) -> P,
     on_scroll: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement
 where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    N: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    S: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
     let rows = rows
         .into_iter()
         .map(|row| {
+            let field = renaming
+                .take_if(|edit| match (&row, edit.thing) {
+                    (Row::Session { id, .. }, Thing::Session(session)) => *id == session,
+                    (Row::Tab { id, .. }, Thing::Tab { tab, .. }) => *id == tab,
+                    (Row::Session { .. }, Thing::Tab { .. })
+                    | (Row::Tab { .. }, Thing::Session(_)) => false,
+                })
+                .map(|edit| {
+                    let width = match row {
+                        Row::Session { .. } => session_row::field_width(row_width()),
+                        Row::Tab { .. } => tab::side_field_width(row_width()),
+                    };
+                    edit.draw(width, theme)
+                });
             draw(
                 row,
+                field,
                 pointer,
                 places,
                 focus_handle,
                 theme,
                 &motion,
                 &on_click,
+                &on_name_press,
+                &on_session_name_press,
                 &on_pointer,
             )
         })
@@ -356,25 +418,33 @@ where
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "what a row is drawn with, and the two things it reports"
+    reason = "what a row is drawn with, and the four things it reports"
 )]
-fn draw<C, P>(
+fn draw<C, N, S, P>(
     row: Row,
+    field: Option<AnyElement>,
     pointer: &Pointer<tabs::Spot>,
     places: &Places,
     focus_handle: &FocusHandle,
     theme: &Theme,
     motion: &impl Fn(PaneId, Status) -> Motion,
     on_click: &impl Fn(tabs::Click) -> C,
+    on_name_press: &impl Fn(TabId) -> N,
+    on_session_name_press: &impl Fn(SessionId) -> S,
     on_pointer: &impl Fn(tabs::Spot) -> P,
 ) -> AnyElement
 where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    N: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    S: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
     match row {
         Row::Session { id, name, open } => {
             let spot = tabs::Spot::Session(id);
+            // The open session's name renames it. A closed one's is no more than its row.
+            let name_press = open.then(|| on_session_name_press(id));
+            let is_named = field.is_none();
             let row = session_row::render(
                 ("side-session", id.into_raw()),
                 name,
@@ -388,9 +458,15 @@ where
                 on_click(tabs::Click::New),
                 Some(on_click(tabs::Click::EndSession(id))),
                 [
-                    open.then(|| places.mark(tooltip::Button::NewTab)),
-                    Some(places.mark(tooltip::Button::EndSession(id))),
+                    (open && is_named).then(|| places.mark(tooltip::Button::NewTab)),
+                    is_named.then(|| places.mark(tooltip::Button::EndSession(id))),
                 ],
+                move |event, window, cx| {
+                    if let Some(name_press) = &name_press {
+                        name_press(event, window, cx);
+                    }
+                },
+                field,
             );
             div()
                 .flex_none()
@@ -414,11 +490,14 @@ where
                 .ring
                 .map(|(pane, status)| (tabs::ring(status), motion(pane, status)));
             // Says where the slot at its right end is.
-            let slot = div()
-                .absolute()
-                .inset_0()
-                .debug_selector(move || format!("side-slot-{}", id.into_raw()))
-                .child(places.mark(tooltip::Button::CloseTab(id)));
+            let slot = field.is_none().then(|| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .debug_selector(move || format!("side-slot-{}", id.into_raw()))
+                    .child(places.mark(tooltip::Button::CloseTab(id)))
+                    .into_any_element()
+            });
             let tab = tab::render_side(
                 ("side-tab", id.into_raw()),
                 title,
@@ -431,9 +510,9 @@ where
                 theme,
                 on_click(tabs::Click::Show(id)),
                 on_click(tabs::Click::Close(id)),
-                |_, _, _| {},
-                Some(slot.into_any_element()),
-                None,
+                on_name_press(id),
+                slot,
+                field,
             );
             div()
                 .flex_none()

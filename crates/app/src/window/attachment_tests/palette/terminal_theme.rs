@@ -309,6 +309,7 @@ fn the_first_frame_with_a_pane_is_drawn_in_the_theme_read_at_the_opening(cx: &mu
         cursor_animation_enabled: true,
         program_clipboard: None,
         option_key: OptionKey::Characters,
+        scrollback_lines: None,
         pending_tree_events: Vec::new(),
     };
     shown.with(|window, gpui_window, cx| {
@@ -393,8 +394,9 @@ fn list_call() -> (String, String, String) {
 /// The step for the light windows' theme, or the dark's, with its rows drawn.
 fn at_terminal_themes<'a>(is_dark: bool, cx: &'a mut TestAppContext) -> Shown<'a> {
     let mut shown = Shown::of(red_panes(), cx);
-    // "Settings: Theme" is first, then the light terminal theme and the dark.
-    shown.runs_setting(1 + usize::from(is_dark));
+    // "Settings: Theme" and "Settings: Scrollback" are first, then the light terminal theme and
+    // the dark.
+    shown.runs_setting(2 + usize::from(is_dark));
     let title = if is_dark { "Dark" } else { "Light" };
     assert_eq!(shown.step_calls(), [list_call()]);
     assert_eq!(shown.step_says(), None, "no row until it is answered");
@@ -445,7 +447,7 @@ fn a_refused_terminal_theme_is_said_and_leaves_the_step_open(cx: &mut TestAppCon
 #[gpui::test]
 fn no_key_reaches_a_pane_while_a_terminal_themes_step_is_open(cx: &mut TestAppContext) {
     let mut shown = Shown::of(red_panes(), cx);
-    shown.runs_setting(2);
+    shown.runs_setting(3);
     // Before the list, with it, and waiting on what was chosen.
     for stage in 0..3 {
         for key in ["x", "tab", "ctrl-c", "cmd-w", "cmd-t", "left"] {

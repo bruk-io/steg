@@ -175,6 +175,7 @@ fn a_new_attach_without_the_value_drops_the_old_one(cx: &mut TestAppContext) {
         cursor_animation_enabled: true,
         program_clipboard: None,
         option_key: OptionKey::Alt,
+        scrollback_lines: None,
         pending_tree_events: Vec::new(),
     };
     shown.with(|window, gpui_window, cx| {

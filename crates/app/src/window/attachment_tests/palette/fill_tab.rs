@@ -292,6 +292,7 @@ fn attaching_to_a_filled_tab_draws_the_fill(cx: &mut TestAppContext) {
         cursor_animation_enabled: true,
         program_clipboard: None,
         option_key: crate::option_key::OptionKey::default(),
+        scrollback_lines: None,
         pending_tree_events: Vec::new(),
     };
     shown.with(|window, gpui_window, cx| {

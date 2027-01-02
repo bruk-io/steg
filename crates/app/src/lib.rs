@@ -40,6 +40,7 @@ mod pointer;
 mod reach;
 mod rename;
 mod scrollback;
+mod scrollback_setting;
 mod scrolls;
 mod selection;
 mod sessions;

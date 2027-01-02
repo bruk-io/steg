@@ -36,14 +36,18 @@ wait_ms = 1000
 
 [[step]]
 key = "cmd-,"
-expect_palette = { typed = ">settings", rows = 7 }
+expect_palette = { typed = ">settings", rows = 8 }
 
 [[step]]
 wait_ms = 300
 
 [[step]]
 key = "down"
-expect_palette = { typed = ">settings", rows = 7 }
+expect_palette = { typed = ">settings", rows = 8 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 8 }
 
 [[step]]
 key = "enter"

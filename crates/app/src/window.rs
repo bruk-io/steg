@@ -59,6 +59,7 @@ use crate::pointer::{Pointer, PointerChange};
 use crate::reach::{Gathered, Pending};
 use crate::rename::Renaming;
 use crate::scrollback::Scrollback;
+use crate::scrollback_setting;
 use crate::scrolls::{Owner, Scrolls};
 use crate::selection::{Begun, CellPoint, Granularity, ScreenRows, Selection};
 use crate::sessions;
@@ -275,6 +276,11 @@ struct Attachment {
     /// The server's `option-key` setting. Here and not beside the window's theme, as every place
     /// a key becomes bytes has the attachment.
     option_key: OptionKey,
+    /// The server's `scrollback-lines` setting, or `None` when it has not said: each attach
+    /// gives it anew.
+    scrollback_lines: Option<usize>,
+    /// The lengths of history asked for and not answered yet.
+    scrollback_sent: HashMap<CallTag, usize>,
     /// The themes asked for and not answered yet. Not the palette's, which may close first.
     themes_sent: HashMap<CallTag, ThemeSetting>,
     /// What has been asked about the text size and not answered yet.
@@ -1189,6 +1195,43 @@ impl Phase {
         }
     }
 
+    /// Takes the `scrollback-lines` setting from `event`, if it is about that, or from the reply
+    /// to what was asked, as a server that sends no event leaves nothing else. Returns whether
+    /// it did.
+    fn follow_scrollback(&mut self, event: &ClientEvent) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let told = match event {
+            ClientEvent::Tree(event) => {
+                let told = scrollback_setting::told_by(event);
+                // The last of the requests may be older than this.
+                if told.is_some() {
+                    attachment.scrollback_sent.clear();
+                }
+                told
+            }
+            ClientEvent::CallReply { tag, result } => {
+                let sent = attachment.scrollback_sent.remove(tag);
+                sent.filter(|_| result.is_ok())
+            }
+            ClientEvent::Update { .. }
+            | ClientEvent::Ended { .. }
+            | ClientEvent::Attached { .. }
+            | ClientEvent::Detached { .. }
+            | ClientEvent::Page { .. }
+            | ClientEvent::Disconnected => None,
+        };
+        let Some(lines) = told else {
+            return false;
+        };
+        attachment.scrollback_lines = Some(lines);
+        if let Some(palette) = &mut attachment.palette {
+            palette.set_scrollback(Some(lines));
+        }
+        true
+    }
+
     /// Takes the `bar-position` setting from `event`, if it is about that.
     fn follow_bar_position(&mut self, event: &ClientEvent) {
         if let Self::Attached(attachment) = self
@@ -1891,6 +1934,11 @@ impl Phase {
         self.open_palette_at(Palette::ask_theme);
     }
 
+    /// Asks how many lines of history a new pane is to keep. It needs no open session.
+    fn ask_scrollback(&mut self) {
+        self.open_palette_at(Palette::ask_scrollback);
+    }
+
     /// Opens the palette at the step for the terminal theme of windows in `appearance`, and asks
     /// the server which themes there are. It needs no open session.
     fn ask_terminal_theme(&mut self, appearance: Appearance) {
@@ -1937,6 +1985,7 @@ impl Phase {
         );
         palette.set_filled(drawn_fill(attachment).is_some());
         palette.set_bar(attachment.bar_position);
+        palette.set_scrollback(attachment.scrollback_lines);
         ask(&mut palette);
         attachment.palette = Some(palette);
         spend_key(attachment);
@@ -2027,6 +2076,10 @@ impl Phase {
                 self.send_theme(setting);
                 None
             }
+            palette::Choice::Scrollback(lines) => {
+                self.send_scrollback(lines);
+                None
+            }
             palette::Choice::Value(value) => {
                 self.send_setting(value);
                 None
@@ -2068,6 +2121,26 @@ impl Phase {
         ]);
         let tag = send_call(attachment, "setting.set", params);
         attachment.themes_sent.insert(tag, setting);
+        if let Some(palette) = &mut attachment.palette {
+            palette.choice_sent(tag);
+        }
+    }
+
+    /// Asks the server to have new panes keep `lines` of history. The palette closes when that
+    /// is done.
+    fn send_scrollback(&mut self, lines: usize) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let params = Map::from_iter([
+            (
+                "target".to_owned(),
+                serde_json::json!(scrollback_setting::NAME),
+            ),
+            ("value".to_owned(), serde_json::json!(lines.to_string())),
+        ]);
+        let tag = send_call(attachment, "setting.set", params);
+        attachment.scrollback_sent.insert(tag, lines);
         if let Some(palette) = &mut attachment.palette {
             palette.choice_sent(tag);
         }
@@ -4576,6 +4649,8 @@ impl AppWindow {
             find_call: None,
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
+            scrollback_lines: attached.scrollback_lines,
+            scrollback_sent: HashMap::new(),
             size_calls: SizeCalls::default(),
             program_clipboard: attached.program_clipboard,
             option_key: attached.option_key,
@@ -4681,6 +4756,9 @@ impl AppWindow {
             cx.notify();
         }
         self.phase.follow_bar_position(&event);
+        if self.phase.follow_scrollback(&event) {
+            cx.notify();
+        }
         if let ClientEvent::CallReply { tag, result } = &event
             && self.terminal_themes.answered(*tag, result)
         {
@@ -6282,6 +6360,7 @@ impl AppWindow {
             | Action::RenameSession
             | Action::EndSession
             | Action::SetTheme
+            | Action::SetScrollback
             | Action::SetTerminalTheme(_)
             | Action::SetProgramClipboard
             | Action::SetOptionKey
@@ -6315,6 +6394,10 @@ impl AppWindow {
             }
             Action::SetTheme => {
                 self.minding_composition(|this| this.phase.ask_theme());
+                cx.notify();
+            }
+            Action::SetScrollback => {
+                self.minding_composition(|this| this.phase.ask_scrollback());
                 cx.notify();
             }
             Action::SetTerminalTheme(appearance) => {
@@ -12067,9 +12150,11 @@ mod attachment_tests {
             find_call: None,
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
+            scrollback_sent: HashMap::new(),
             size_calls: SizeCalls::default(),
             program_clipboard: None,
             option_key: OptionKey::default(),
+            scrollback_lines: None,
             bar_position: None,
             lines: OpenLines::default(),
             starts: HashMap::new(),

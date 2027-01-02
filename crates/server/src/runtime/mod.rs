@@ -477,6 +477,7 @@ impl Runtime {
                 let now = Moment::new(Instant::now().duration_since(state.clock_origin));
                 let status = events::status_to_be_unset(state, context, resolved, now);
                 let before = Arrangement::of(&state.tree);
+                let clipboard = events::program_clipboard(state);
                 let response = dispatch::dispatch(
                     &mut state.tree,
                     &mut state.settings,
@@ -500,6 +501,8 @@ impl Runtime {
                         state.themes.keep(chosen.name, chosen.colours);
                     }
                     state.themes.drop_unnamed(&state.settings);
+                    // Before the reply is queued, so no copy is sent after it (R4).
+                    events::program_clipboard_changed(state, &clipboard);
                     emit_setting_changed_event(state, resolved);
                     if let Some((pane, before)) = status {
                         events::emit_status_unless(state, pane, before, now);

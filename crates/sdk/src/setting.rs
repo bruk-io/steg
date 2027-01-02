@@ -52,6 +52,8 @@ pub struct Setting {
 /// `terminal-theme-light` and `terminal-theme-dark` (`choose-terminal-colour-themes` R1) name the
 /// theme the terminal is drawn with in a light and in a dark window. They are `Text`: which names
 /// are themes is the server's to say, since most are files on its machine.
+/// `program-clipboard` (`turn-off-programs-copying-to-the-clipboard` R1) is whether what a
+/// program in a pane copies is sent to the clients viewing it. The server alone enforces it.
 #[must_use]
 pub fn settings() -> Vec<Setting> {
     vec![
@@ -126,6 +128,12 @@ pub fn settings() -> Vec<Setting> {
             value: ValueKind::Text,
             default: STEG_DARK.name,
             summary: "The terminal's colour theme in a dark window, by name (R1)",
+        },
+        Setting {
+            name: "program-clipboard",
+            value: ValueKind::Choice(vec!["on".into(), "off".into()]),
+            default: "on",
+            summary: "Whether programs in panes may copy to the clipboard (R1)",
         },
     ]
 }
@@ -237,6 +245,21 @@ mod tests {
             assert_eq!(setting.default, default, "{name}");
             assert!(!setting.summary.is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn program_clipboard_is_a_closed_choice_of_on_and_off_defaulting_to_on() {
+        let program_clipboard = settings()
+            .into_iter()
+            .find(|setting| setting.name == "program-clipboard")
+            .expect("program-clipboard is a registered setting");
+
+        assert_eq!(
+            program_clipboard.value,
+            ValueKind::Choice(vec!["on".into(), "off".into()])
+        );
+        assert_eq!(program_clipboard.default, "on");
+        assert!(!program_clipboard.summary.is_empty());
     }
 
     #[test]

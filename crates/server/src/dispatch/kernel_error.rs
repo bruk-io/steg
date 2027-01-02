@@ -324,6 +324,7 @@ mod tests {
         let mapped = map_kernel_error(Error::InvalidSettingValue {
             name: "appearance".to_string(),
             value: "neon".to_string(),
+            reason: None,
         });
         assert_eq!(mapped.code, ErrorCode::BadRequest);
     }

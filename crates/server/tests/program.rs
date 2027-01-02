@@ -218,8 +218,15 @@ fn a_programs_exit_code_reaches_the_event_channel() {
     let (events_tx, events_rx) = mpsc::channel();
     let pane = PaneId::from_raw(1);
 
-    let handle =
-        steg_server::start(spec(), pane, Arc::new(launcher), events_tx, TEST_TICK).unwrap();
+    let handle = steg_server::start(
+        spec(),
+        pane,
+        Arc::new(launcher),
+        events_tx,
+        TEST_TICK,
+        steg_sdk::DEFAULT_SCROLLBACK_LINES,
+    )
+    .unwrap();
     let driver = recv_bounded(&drivers, "the launcher to hand back its own FakeDriver");
 
     driver.end(3);
@@ -237,8 +244,15 @@ fn output_printed_before_exit_is_in_the_snapshot() {
     let (events_tx, events_rx) = mpsc::channel();
     let pane = PaneId::from_raw(1);
 
-    let handle =
-        steg_server::start(spec(), pane, Arc::new(launcher), events_tx, TEST_TICK).unwrap();
+    let handle = steg_server::start(
+        spec(),
+        pane,
+        Arc::new(launcher),
+        events_tx,
+        TEST_TICK,
+        steg_sdk::DEFAULT_SCROLLBACK_LINES,
+    )
+    .unwrap();
     let mut driver = recv_bounded(&drivers, "the launcher to hand back its own FakeDriver");
 
     driver.print(b"hello");
@@ -260,8 +274,15 @@ fn restarting_keeps_the_same_terminal_so_old_output_survives_a_new_run() {
     let (events_tx, events_rx) = mpsc::channel();
     let pane = PaneId::from_raw(1);
 
-    let handle =
-        steg_server::start(spec(), pane, Arc::new(launcher), events_tx, TEST_TICK).unwrap();
+    let handle = steg_server::start(
+        spec(),
+        pane,
+        Arc::new(launcher),
+        events_tx,
+        TEST_TICK,
+        steg_sdk::DEFAULT_SCROLLBACK_LINES,
+    )
+    .unwrap();
     let mut first_driver = recv_bounded(&drivers, "the launcher to hand back its own FakeDriver");
     first_driver.print(b"first-run");
     first_driver.end(3);
@@ -286,8 +307,15 @@ fn resize_reaches_the_terminal_even_with_no_program_running() {
     let (events_tx, events_rx) = mpsc::channel();
     let pane = PaneId::from_raw(1);
 
-    let handle =
-        steg_server::start(spec(), pane, Arc::new(launcher), events_tx, TEST_TICK).unwrap();
+    let handle = steg_server::start(
+        spec(),
+        pane,
+        Arc::new(launcher),
+        events_tx,
+        TEST_TICK,
+        steg_sdk::DEFAULT_SCROLLBACK_LINES,
+    )
+    .unwrap();
     let driver = recv_bounded(&drivers, "the launcher to hand back its own FakeDriver");
     driver.end(0);
     recv_bounded(&events_rx, "the fake program's own PaneEvent");
@@ -306,8 +334,15 @@ fn a_pane_with_no_program_running_accepts_input_as_a_no_op() {
     let (events_tx, events_rx) = mpsc::channel();
     let pane = PaneId::from_raw(1);
 
-    let handle =
-        steg_server::start(spec(), pane, Arc::new(launcher), events_tx, TEST_TICK).unwrap();
+    let handle = steg_server::start(
+        spec(),
+        pane,
+        Arc::new(launcher),
+        events_tx,
+        TEST_TICK,
+        steg_sdk::DEFAULT_SCROLLBACK_LINES,
+    )
+    .unwrap();
     let driver = recv_bounded(&drivers, "the launcher to hand back its own FakeDriver");
     driver.end(0);
     recv_bounded(&events_rx, "the fake program's own PaneEvent");

@@ -2478,3 +2478,152 @@ fn two_runtimes_built_with_the_fixed_test_source_mint_the_same_name_sequence() {
         "the fixed test double must mint the identical sequence every construction"
     );
 }
+
+// --- keep-more-scrollback R3: a new pane keeps what the setting says --------
+
+/// Prints 30,000 numbered lines, says it has, and stays.
+fn prints_30000_lines() -> Value {
+    json!([
+        "sh",
+        "-c",
+        "seq -f 'line-%g' 1 30000; echo end-of-print; exec sleep 600"
+    ])
+}
+
+fn set_scrollback(runtime: &Runtime, api: &Description, lines: &str) {
+    ok(runtime.handle(
+        api,
+        &no_context(),
+        &request(
+            "setting.set",
+            vec![
+                ("target", json!("scrollback-lines")),
+                ("value", json!(lines)),
+            ],
+        ),
+    ));
+}
+
+/// What `method` lists under `target`, each as a target of its own.
+fn listed(runtime: &Runtime, api: &Description, method: &str, target: Option<&str>) -> Vec<String> {
+    let pairs = target.map(|target| vec![("target", json!(target))]);
+    ok(runtime.handle(
+        api,
+        &no_context(),
+        &request(method, pairs.unwrap_or_default()),
+    ))
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|record| format!("@{}", id_of(record)))
+    .collect()
+}
+
+/// Every pane the server holds, each as a target.
+fn pane_ids(runtime: &Runtime, api: &Description) -> Vec<String> {
+    listed(runtime, api, "session.list", None)
+        .iter()
+        .flat_map(|session| listed(runtime, api, "tab.list", Some(session)))
+        .flat_map(|tab| listed(runtime, api, "pane.list", Some(&tab)))
+        .collect()
+}
+
+/// Everything `pane` keeps, once its program has printed all it will.
+fn everything_kept(runtime: &Runtime, api: &Description, pane: &str) -> String {
+    poll(|| {
+        let text = ok(runtime.handle(
+            api,
+            &no_context(),
+            &request(
+                "pane.capture",
+                vec![("target", json!(pane)), ("scrollback", json!(true))],
+            ),
+        ));
+        let text = text.as_str().unwrap().to_string();
+        text.contains("end-of-print").then_some(text)
+    })
+}
+
+/// Makes a pane by each of `session.new`, `tab.new` and `pane.split`, directly and through
+/// `api.call`, all printing the same lines. Gives their ids.
+fn one_pane_made_each_way(runtime: &Runtime, api: &Description) -> Vec<String> {
+    let mut panes: Vec<String> = Vec::new();
+    for through_api_call in [false, true] {
+        for method in ["session.new", "tab.new", "pane.split"] {
+            let before = pane_ids(runtime, api);
+            let mut pairs = vec![("program", prints_30000_lines())];
+            if method == "tab.new" {
+                let sessions = listed(runtime, api, "session.list", None);
+                pairs.push(("target", json!(sessions[0])));
+            }
+            if method == "pane.split" {
+                pairs.push(("target", json!(before.last().unwrap())));
+                pairs.push(("direction", json!("right")));
+            }
+            let call = if through_api_call {
+                api_call(method, pairs)
+            } else {
+                request(method, pairs)
+            };
+            ok(runtime.handle(api, &no_context(), &call));
+            let made: Vec<String> = pane_ids(runtime, api)
+                .into_iter()
+                .filter(|id| !before.contains(id))
+                .collect();
+            assert_eq!(made.len(), 1, "{method} makes one pane");
+            panes.extend(made);
+        }
+    }
+    panes
+}
+
+#[test]
+fn every_way_of_making_a_pane_follows_the_scrollback_setting() {
+    let (runtime, api) = runtime();
+    set_scrollback(&runtime, &api, "50000");
+
+    for pane in one_pane_made_each_way(&runtime, &api) {
+        let text = everything_kept(&runtime, &api, &pane);
+        assert!(
+            text.starts_with("line-1\n"),
+            "pane {pane} lost its first line; it starts {:?}",
+            text.lines().next()
+        );
+    }
+}
+
+#[test]
+fn a_pane_made_at_the_default_drops_the_first_of_30000_lines() {
+    let (runtime, api) = runtime();
+    ok(runtime.handle(
+        &api,
+        &no_context(),
+        &request("session.new", vec![("program", prints_30000_lines())]),
+    ));
+
+    let text = everything_kept(&runtime, &api, &pane_ids(&runtime, &api)[0]);
+
+    assert!(!text.starts_with("line-1\n"));
+    assert!(
+        text.contains("\nline-21000\n"),
+        "about its newest 10,000 are kept; it starts {:?} and has {} lines",
+        text.lines().next(),
+        text.lines().count()
+    );
+}
+
+#[test]
+fn a_pane_made_at_0_keeps_less_than_one_engine_page() {
+    let (runtime, api) = runtime();
+    set_scrollback(&runtime, &api, "0");
+    ok(runtime.handle(
+        &api,
+        &no_context(),
+        &request("session.new", vec![("program", prints_30000_lines())]),
+    ));
+
+    let text = everything_kept(&runtime, &api, &pane_ids(&runtime, &api)[0]);
+
+    let lines = text.lines().count();
+    assert!(lines < 1000, "{lines} lines kept");
+}

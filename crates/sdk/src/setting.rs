@@ -18,6 +18,13 @@
 use crate::description::ValueKind;
 use crate::theme_builtin::{STEG_DARK, STEG_LIGHT};
 
+/// The lines of history a pane keeps when `scrollback-lines` has no override
+/// (`keep-more-scrollback` R1). The registry's default says the same.
+pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+
+/// The most `scrollback-lines` takes (R2).
+pub const MAX_SCROLLBACK_LINES: usize = 50_000;
+
 /// One entry in the registry: a name, the kind of value it takes, its
 /// default, and one line describing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +61,8 @@ pub struct Setting {
 /// are themes is the server's to say, since most are files on its machine.
 /// `program-clipboard` (`turn-off-programs-copying-to-the-clipboard` R1) is whether what a
 /// program in a pane copies is sent to the clients viewing it. The server alone enforces it.
+/// `scrollback-lines` (`keep-more-scrollback` R1) is how many lines of history a pane made from
+/// now on keeps.
 #[must_use]
 pub fn settings() -> Vec<Setting> {
     vec![
@@ -134,6 +143,12 @@ pub fn settings() -> Vec<Setting> {
             value: ValueKind::Choice(vec!["on".into(), "off".into()]),
             default: "on",
             summary: "Whether programs in panes may copy to the clipboard (R1)",
+        },
+        Setting {
+            name: "scrollback-lines",
+            value: ValueKind::Integer,
+            default: "10000",
+            summary: "The lines of history a new pane keeps, 0 to 50000 (R1, R2)",
         },
     ]
 }
@@ -260,6 +275,21 @@ mod tests {
         );
         assert_eq!(program_clipboard.default, "on");
         assert!(!program_clipboard.summary.is_empty());
+    }
+
+    #[test]
+    fn scrollback_lines_is_a_whole_number_defaulting_to_the_constant() {
+        let scrollback = settings()
+            .into_iter()
+            .find(|setting| setting.name == "scrollback-lines")
+            .expect("scrollback-lines is a registered setting");
+
+        assert_eq!(scrollback.value, ValueKind::Integer);
+        assert_eq!(
+            scrollback.default,
+            super::DEFAULT_SCROLLBACK_LINES.to_string()
+        );
+        assert!(!scrollback.summary.is_empty());
     }
 
     #[test]

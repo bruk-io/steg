@@ -1260,6 +1260,92 @@ fn setting_unset_broadcasts_setting_changed_with_the_reverted_default() {
     stop_server(&stop, handle);
 }
 
+/// `keep-more-scrollback` R1: the setting is shown, listed, set and unset as the others are.
+#[test]
+fn scrollback_lines_is_10000_on_a_new_server_and_set_and_unset_each_say_it_changed() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut client_stream, mut client_connection) = connect_and_handshake(&socket_path);
+    let (mut sub_stream, mut sub_connection) = connect_and_handshake(&socket_path);
+    subscribe(
+        &mut sub_stream,
+        &mut sub_connection,
+        None,
+        Some("setting.changed"),
+        true,
+    );
+    let mut ask = |method: &str, params: Value| {
+        let params = params.as_object().expect("named parameters").clone();
+        match call(&mut client_stream, &mut client_connection, method, params) {
+            Response::Ok(value) => value,
+            Response::Error(error) => panic!("{method} failed: {error:?}"),
+        }
+    };
+    let record =
+        |value: &str| json!({"name": "scrollback-lines", "value": value, "default": "10000"});
+    let target = json!({"target": "scrollback-lines"});
+    let listed = |list: &Value| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["name"] == json!("scrollback-lines"))
+            .cloned()
+            .expect("listed")
+    };
+
+    assert_eq!(ask("setting.show", target.clone()), record("10000"));
+    assert_eq!(listed(&ask("setting.list", json!({}))), record("10000"));
+
+    for (method, params, value) in [
+        (
+            "setting.set",
+            json!({"target": "scrollback-lines", "value": "50000"}),
+            "50000",
+        ),
+        ("setting.unset", target.clone(), "10000"),
+    ] {
+        ask(method, params);
+        assert_eq!(
+            read_event(&mut sub_stream, &mut sub_connection),
+            TreeEvent::SettingChanged {
+                name: "scrollback-lines".into(),
+                value: value.into(),
+            }
+        );
+        assert_eq!(ask("setting.show", target.clone()), record(value));
+        assert_eq!(listed(&ask("setting.list", json!({}))), record(value));
+    }
+
+    stop_server(&stop, handle);
+}
+
+/// `keep-more-scrollback` R10: a chosen limit lasts until the server stops.
+#[test]
+fn a_new_server_does_not_remember_the_scrollback_lines_of_the_last() {
+    let show = |socket_path: &std::path::Path, set: Option<&str>| {
+        let (mut stream, mut connection) = connect_and_handshake(socket_path);
+        let mut params = Map::new();
+        params.insert("target".to_string(), json!("scrollback-lines"));
+        if let Some(value) = set {
+            let mut set_params = params.clone();
+            set_params.insert("value".to_string(), json!(value));
+            let response = call(&mut stream, &mut connection, "setting.set", set_params);
+            assert!(matches!(response, Response::Ok(_)), "{response:?}");
+        }
+        match call(&mut stream, &mut connection, "setting.show", params) {
+            Response::Ok(record) => record["value"].clone(),
+            Response::Error(error) => panic!("{error:?}"),
+        }
+    };
+
+    let (_first_dir, first_path, stop, handle) = start_server();
+    assert_eq!(show(&first_path, Some("50000")), json!("50000"));
+    stop_server(&stop, handle);
+
+    let (_second_dir, second_path, stop, handle) = start_server();
+    assert_eq!(show(&second_path, None), json!("10000"));
+    stop_server(&stop, handle);
+}
+
 /// C2's own asymmetry, proven against a subscriber that is *not* `--all`,
 /// with `filter.session` set to one real session, never checked for a
 /// setting change (spec.md's own "a deliberate asymmetry from every

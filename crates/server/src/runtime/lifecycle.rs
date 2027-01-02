@@ -548,6 +548,7 @@ mod stop_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 

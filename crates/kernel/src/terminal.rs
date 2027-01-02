@@ -93,6 +93,9 @@ use crate::wrap;
 #[derive(Debug)]
 pub struct Terminal {
     engine: Engine,
+    /// The fewest rows of history to keep once that many have been printed. The engine's own
+    /// line limit is higher ([`engine_line_limit`]).
+    scrollback_limit: usize,
     /// Watches the bytes [`Terminal::write`] feeds `engine`, for the keyboard
     /// protocol's requests and for the one fact R5
     /// (`the-cursor-animates-by-default`) needs that the engine's own
@@ -201,10 +204,15 @@ pub struct Terminal {
     /// the split bound that keeps it safe to rely on, and the
     /// epoch-ending fallback for when it is lost anyway.
     prune_anchor: Option<PruneAnchor>,
+    /// Follows the primary screen's oldest row, so that a change of height can tell whether the
+    /// engine dropped rows from the top: it is then lost, or no longer at the top. Set again
+    /// after each piece and resize that leaves the primary screen up. It adds no row that a
+    /// resize cannot trim, the oldest row being above the cursor.
+    oldest_anchor: Option<TrackedGridRef>,
     /// Bumped by a column-count-changing resize, which reflows the
     /// primary screen and leaves no row at the position any previously
-    /// issued [`RowId`] named - an id from an earlier epoch is always
-    /// answered as gone, never remapped.
+    /// issued [`RowId`] named, and by a change of height that dropped rows -
+    /// an id from an earlier epoch is always answered as gone, never remapped.
     epoch: u64,
     /// The point [`Terminal::changes_since`] hands out and checks a
     /// caller's own point against. Starts at `0`, a value never handed
@@ -483,8 +491,9 @@ pub enum CommandMark {
 }
 
 impl Terminal {
-    /// Creates a terminal of the given size, with scrollback kept to
-    /// `scrollback_lines` rows (doc-9 R15).
+    /// Creates a terminal of the given size, which keeps at least its `scrollback_lines` newest
+    /// rows of history (doc-9 R15, `keep-more-scrollback.R3`), and at most one engine page more.
+    /// Nothing keeps no history.
     ///
     /// # Errors
     ///
@@ -498,7 +507,7 @@ impl Terminal {
         })
         .map_err(Error::Engine)?;
         engine
-            .set_scrollback_max_lines(Some(scrollback_lines))
+            .set_scrollback_max_lines(Some(engine_line_limit(scrollback_lines, page_rows(cols))))
             .map_err(Error::Engine)?;
         // `Options::default()`'s byte limit (10 MB) is otherwise still in
         // force alongside the line limit, and "the first limit reached
@@ -506,9 +515,10 @@ impl Terminal {
         // the byte limit could silently bind before `scrollback_lines`
         // does, which would make R15's configured number not mean what
         // it says. Disabling it makes the line limit the only one in
-        // force.
+        // force. A line limit of nothing still keeps up to a page, and only a byte limit of
+        // nothing keeps no history at all.
         engine
-            .set_scrollback_max_bytes(None)
+            .set_scrollback_max_bytes((scrollback_lines == 0).then_some(0))
             .map_err(Error::Engine)?;
         // The engine answers no question about its size until it has been given one this way.
         engine.resize(cols, rows, 0, 0).map_err(Error::Engine)?;
@@ -531,8 +541,9 @@ impl Terminal {
                 hold.frame = HeldFrame::capture(engine, &mut held_render.borrow_mut(), blink).ok();
             }
         })));
-        Ok(Self {
+        let mut terminal = Self {
             engine,
+            scrollback_limit: scrollback_lines,
             blink_request,
             keyboard: Keyboard::default(),
             groups: None,
@@ -545,6 +556,7 @@ impl Terminal {
             reported: Reported::default(),
             rows_scrolled_off: 0,
             prune_anchor: None,
+            oldest_anchor: None,
             epoch: 0,
             seq: 0,
             last_reported: None,
@@ -555,7 +567,9 @@ impl Terminal {
             has_keyboard: None,
             focus_reporting: false,
             theme_colours: None,
-        })
+        };
+        terminal.track_oldest_row();
+        Ok(terminal)
     }
 
     /// Feeds bytes through the engine's VT parser (doc-9 R14, R92),
@@ -697,66 +711,25 @@ impl Terminal {
     /// [`Terminal::prune_anchor`] out from under itself before that same
     /// piece's own [`Terminal::reconcile_prune`] reads it back.
     ///
-    /// `scrollback_max_lines` (the pane's own configured R15 limit, read
-    /// back from the engine rather than duplicated in a field here) plus
-    /// the active viewport's own height (`rows()`, which pruning never
-    /// touches) is "the pane's own kept-row capacity" this task's own plan
-    /// names - a row count, with no byte-to-row conversion needed, since a
-    /// piece can add at most one new row per byte of ordinary input. **That
-    /// sum on its own is not a safe bound, found by test, not assumed**:
-    /// fed in one piece against a pane already at the top of its own
-    /// sawtooth (`scrollback_max_lines + rows()` itself, confirmed by
-    /// measuring it directly - `set_scrollback_max_lines`'s own "up to one
-    /// page" slop describes the oscillation *below* this ceiling, not
-    /// above it), a piece this large can require evicting several whole
-    /// pages at once to come back under the cap - enough, at a realistic
-    /// 10,000-line cap with 80-column lines, to prune everything the piece
-    /// found there, anchor included (measured directly: one page there is
-    /// 590 rows, and the catch-up eviction for a full-sum-sized piece
-    /// reaches close to the pane's entire pre-piece content). Halving the
-    /// sum keeps it conservative without computing a page's own row count
-    /// from its byte size at all: at the very top of the sawtooth, a piece
-    /// of exactly half still only forces catching up by roughly half the
-    /// cap's worth, confirmed by test to leave comfortable room (in the
-    /// thousands of rows, at that same configuration) before reaching back
-    /// far enough to prune the anchor.
+    /// `scrollback_limit` (the pane's own R15 limit) plus the active viewport's own height
+    /// (`rows()`, which pruning never touches) is a row count the pane is sure to hold once it
+    /// is full, and a piece can add at most one new row per byte of ordinary input. Half of that
+    /// sum leaves the anchor well short of being pruned: the pane keeps at least its limit of
+    /// history however it prunes ([`engine_line_limit`]). The sum itself is not a safe bound,
+    /// found by test, not assumed.
     ///
-    /// **That margin holds only while one page is a modest fraction of
-    /// the configured cap** - true of doc-9 R15's own real default
-    /// (10,000 lines; one page measured at 590 rows there, under 6% of
-    /// the cap), weaker at a cap configured well below one page's own row
-    /// count (confirmed by test at a 300-line cap, the property tests'
-    /// own `scrollback_lines`, where one page alone is nearly double the
-    /// cap: `repeated_split_bound_sized_pieces_can_still_lose_the_anchor_
-    /// at_a_tiny_cap`, below, finds exactly that - one piece of this
-    /// bound's own size still survives there too, but repeated ones, the
-    /// cumulative shape the property tests' own "occasional large chunk"
-    /// produces once `Terminal::write`'s own chunking turns it into
-    /// several, eventually cross one page's own threshold and lose it).
-    /// This bound is a throughput optimisation for the common,
-    /// realistically-configured case, not a correctness guarantee on its
-    /// own: the epoch-ending fallback ([`Terminal::reconcile_prune`]) is
-    /// what keeps every configuration correct regardless, by simply firing
-    /// more often at a cap this small - exactly the "drop scrollback
-    /// rather than risk a wrong id" trade this task's own plan accepts
-    /// as the safe floor, not a gap this bound needs to close on its
-    /// own.
+    /// The bound is a throughput optimisation, not a correctness guarantee on its own: the
+    /// epoch-ending fallback ([`Terminal::reconcile_prune`]) is what keeps every case correct.
     ///
     /// Best effort like the rest of this bookkeeping: an engine error
-    /// reading either number reads as `0` for that term, never as a
+    /// reading the height reads as `0` for that term, never as a
     /// reason to fail - the caller's own `.max(1)` keeps a zero-sized
     /// chunk from panicking `[T]::chunks`, at the cost of feeding the
     /// engine one byte at a time only in that otherwise-unreachable
     /// condition.
     fn split_bound(&self) -> usize {
-        let scrollback_lines = self
-            .engine
-            .scrollback_max_lines()
-            .ok()
-            .flatten()
-            .unwrap_or(0);
         let rows = self.engine.rows().map(usize::from).unwrap_or(0);
-        (scrollback_lines + rows) / 2
+        (self.scrollback_limit + rows) / 2
     }
 
     /// Feeds one piece - at most [`Terminal::split_bound`] bytes - through
@@ -820,6 +793,7 @@ impl Terminal {
         self.drain_events();
         self.note_focus_reporting();
         self.reconcile_prune();
+        self.track_oldest_row();
     }
 
     /// Says whether the pane has the keyboard. A program with focus reporting (mode 1004) on is
@@ -1112,12 +1086,35 @@ impl Terminal {
         }
     }
 
+    /// Whether [`Terminal::oldest_anchor`] still follows the oldest row.
+    fn follows_oldest_row(&self) -> bool {
+        self.oldest_anchor.as_ref().is_some_and(
+            |anchor| matches!(anchor.point(PointSpace::Screen), Ok(Some(coord)) if coord.y == 0),
+        )
+    }
+
+    /// Puts [`Terminal::oldest_anchor`] back on the oldest row, if the primary screen is up and
+    /// it is not there. On an engine error it stays off it, which the next change of height
+    /// takes for dropped rows.
+    fn track_oldest_row(&mut self) {
+        if self.alternate_screen().unwrap_or(true) || self.follows_oldest_row() {
+            return;
+        }
+        let top = Point::Screen(PointCoordinate { x: 0, y: 0 });
+        match &mut self.oldest_anchor {
+            Some(anchor) => {
+                let _ = anchor.set(&mut self.engine, top);
+            }
+            None => self.oldest_anchor = self.engine.track_grid_ref(top).ok(),
+        }
+    }
+
     /// Ends the current identity epoch exactly the way a column-count-
     /// changing [`Terminal::resize`] already does: every [`RowId`] issued
-    /// before this point is retired, never remapped, because [`Terminal::
-    /// reconcile_prune`] can no longer tell how many rows were really
-    /// pruned - the one anchor that measured it exactly is gone, or
-    /// reports a position this task's own reasoning says is impossible.
+    /// before this point is retired, never remapped, because how many rows
+    /// were dropped is not known: [`Terminal::reconcile_prune`]'s anchor is
+    /// gone, or reports a position this task's own reasoning says is
+    /// impossible, or [`Terminal::resize`] lost the oldest row.
     /// This drops the client's held scrollback rather than risking a wrong
     /// one - the safe floor this mechanism relies on, not a last resort to
     /// avoid.
@@ -1519,11 +1516,10 @@ impl Terminal {
     }
 
     /// The real number of scrollback rows this terminal is holding (AC
-    /// #1): never the configured limit, which page-granularity pruning
-    /// in the engine only approximates (within a few percent at R15's
-    /// real 10,000-line default; measured far looser at a much smaller
-    /// configured limit, where a single page can hold many times the
-    /// limit's own row count).
+    /// #1): never the configured limit. The engine prunes a whole page at a
+    /// time, so once the limit has been printed this is at least the limit and
+    /// at most one page over it, where one page can hold many times a small
+    /// limit's own rows.
     ///
     /// # Errors
     ///
@@ -1991,10 +1987,15 @@ impl Terminal {
     /// primary screen, which can both inflate the row count with nothing
     /// lost and itself prune rows outright, with no way to tell those two
     /// apart from the outside - so every [`RowId`] issued before this
-    /// point is retired rather than guessed at). A row-count-only resize
-    /// never does this: confirmed by test, it only moves rows between
-    /// scrollback and the active area, never reflowing or pruning, so it
-    /// never changes `total_rows` either.
+    /// point is retired rather than guessed at).
+    ///
+    /// Ends it too when a change of height dropped rows from the top of the
+    /// primary screen, whichever screen is up: with no history kept the
+    /// engine erases the rows a shrink pushes off, and with a full one it may
+    /// drop a whole page. [`Terminal::oldest_anchor`] says whether it did;
+    /// `total_rows` cannot, as a shrink also trims blank rows off the bottom.
+    /// A change of height that drops nothing only moves rows between
+    /// scrollback and the active area, and keeps the epoch.
     ///
     /// A column-count change resizes both screens together (confirmed by
     /// reading the engine: `Terminal.zig`'s own `resize` reflows the
@@ -2013,7 +2014,12 @@ impl Terminal {
         // for the reason the anchor above is not.
         self.hold.borrow_mut().frame = None;
         let cols_before = self.engine.cols().map_err(Error::Engine)?;
+        let rows_before = self.engine.rows().map_err(Error::Engine)?;
+        // A reflow prunes as it goes, and the pages it reads were laid out for the old width:
+        // the engine is given room for a page of either until it is done.
+        self.set_page_of_room(page_rows(cols_before).max(page_rows(cols)))?;
         let result = self.engine.resize(cols, rows, 0, 0).map_err(Error::Engine);
+        self.set_page_of_room(page_rows(self.engine.cols().map_err(Error::Engine)?))?;
         self.drain_events();
 
         if result.is_ok() {
@@ -2021,13 +2027,25 @@ impl Terminal {
             if cols_after != cols_before {
                 self.epoch += 1;
                 self.rows_scrolled_off = self.engine.total_rows().map_err(Error::Engine)? as u64;
+            } else if rows != rows_before && !self.follows_oldest_row() {
+                self.end_epoch_losing_the_anchor();
             }
             if !self.alternate_screen().unwrap_or(false) {
                 self.reanchor();
             }
+            self.track_oldest_row();
         }
 
         result
+    }
+
+    /// Gives the engine the pane's limit and `page` rows over it ([`engine_line_limit`]).
+    fn set_page_of_room(&mut self, page: usize) -> Result<(), Error> {
+        let limit = engine_line_limit(self.scrollback_limit, page);
+        self.engine
+            .set_scrollback_max_lines(Some(limit))
+            .map_err(Error::Engine)?;
+        Ok(())
     }
 
     /// Makes this as a new terminal is, but for what it is keeping, for another program to run
@@ -2375,6 +2393,31 @@ fn application_cursor_keys_of(engine: &Engine) -> Result<bool, Error> {
 /// for why this is a free function.
 fn alternate_screen_of(engine: &Engine) -> Result<bool, Error> {
     Ok(engine.active_screen().map_err(Error::Engine)? == EngineScreen::Alternate)
+}
+
+/// The most rows one page of the engine's history can hold at `cols` columns.
+///
+/// A page's rows and cells fit in under 400 KiB, at 8 bytes a row and 8 a cell; styles, clusters
+/// and links are kept beside them and take no rows away from that. A row too wide for such a page
+/// is kept in a larger one of 215 rows: from about 48,000 columns, taken here from a little below,
+/// since a page held to be too large only keeps more.
+fn page_rows(cols: u16) -> usize {
+    const PAGE_BYTES: usize = 400 * 1024;
+    const TOO_WIDE: u16 = 45_000;
+    if cols >= TOO_WIDE {
+        215
+    } else {
+        PAGE_BYTES / (8 * (usize::from(cols) + 1))
+    }
+}
+
+/// The line limit to give the engine for a pane that is to keep at least `limit` lines.
+///
+/// The engine treats its limit as a ceiling: once past it, it drops its whole oldest page
+/// (`PageList.Limits.enforce`), which leaves up to a page less than the limit. One page over
+/// `limit` leaves at least `limit`.
+fn engine_line_limit(limit: usize, page: usize) -> usize {
+    if limit == 0 { 0 } else { limit + page }
 }
 
 /// [`Terminal::oldest_row`]'s own logic, shared with [`Terminal::
@@ -2848,6 +2891,10 @@ fn uri_from_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[cfg(test)]
+mod resize_ids;
+#[cfg(test)]
+mod scrollback_limit;
 #[cfg(test)]
 mod wrap_property;
 
@@ -4723,7 +4770,7 @@ mod tests {
         // Each line starts with its number, from 0, and 12,000 of them are written, so the
         // number of lines held is 12,000 less the oldest one's.
         for (length, oldest_written, oldest_at_40, oldest_back_at_80) in
-            [(79, 2364, 7036, 7036), (6, 2364, 2364, 2364)]
+            [(79, 1773, 6445, 6445), (6, 1773, 1773, 1773)]
         {
             let line = |number: u32| format!("{number:06}{}", "x".repeat(length - 6));
             let mut term = Terminal::new(80, 24, 10_000).unwrap();
@@ -5534,7 +5581,8 @@ mod tests {
 
         let mut chunked = build_warmed_up_pane();
         let epoch_before = chunked.epoch;
-        let piece = vec![b'\n'; chunked.split_bound() * 2];
+        // Three bounds is more rows than the pane keeps at its fullest.
+        let piece = vec![b'\n'; chunked.split_bound() * 3];
         chunked.write(&piece); // the real, public API: chunks internally
         assert_eq!(
             chunked.epoch, epoch_before,
@@ -5607,25 +5655,12 @@ mod tests {
         );
     }
 
-    /// The other half of the finding above, at the cap this task's own
-    /// property tests use (300 lines): one piece sized to exactly the
-    /// split bound still survives even there (checked below) - one page
-    /// (measured at 590 rows for this line length) is a high absolute
-    /// threshold a single such piece does not reach from a cold start.
-    /// What the property tests actually ran into is the *cumulative*
-    /// effect of several bound-sized pieces in a row (their own
-    /// "occasional large chunk", several times the bound, which
-    /// `Terminal::write`'s own chunking turns into exactly that):
-    /// confirmed here by feeding enough of them that accumulated growth
-    /// finally crosses one page's own threshold, at which point the
-    /// split bound's own margin no longer holds and the epoch-ending
-    /// fallback takes over - the honest result at this cap, not a bug
-    /// to fix, and exactly what `Terminal::split_bound`'s own doc now
-    /// says plainly: the bound is a throughput optimisation at a
-    /// realistically large cap, never a correctness requirement on its
-    /// own.
+    /// The other half of the finding above, at the cap this task's own property tests use (300
+    /// lines): many pieces of the split bound in a row keep the anchor there too, since a pane
+    /// keeps at least its limit of history (`keep-more-scrollback.R3`) and a piece is at most
+    /// half of that and the screen's height.
     #[test]
-    fn repeated_split_bound_sized_pieces_can_still_lose_the_anchor_at_a_tiny_cap() {
+    fn repeated_split_bound_sized_pieces_keep_the_anchor_at_a_tiny_cap() {
         let mut term = Terminal::new(80, 24, 300).unwrap();
         for i in 0..1_200u32 {
             term.write(
@@ -5640,36 +5675,25 @@ mod tests {
         let floor_before = term.oldest_row();
         let top_before = term.top_row().unwrap();
 
-        // Exactly one bound-sized piece survives, confirmed first.
-        term.write(&vec![b'\n'; bound]);
+        // A hundred of them in one `write` call, which is chunked into bound-sized pieces.
+        term.write(&vec![b'\n'; bound * 100]);
+
         assert_eq!(
             term.epoch, epoch_before,
-            "exactly one split-bound-sized piece must still survive at this cap - the \
-             cumulative effect below is the thing that overruns it, not a single piece"
-        );
-
-        // Several more, matching the property tests' own "occasional
-        // large chunk" shape (several times the bound in one `write`
-        // call, which is internally chunked into bound-sized pieces).
-        term.write(&vec![b'\n'; bound * 10]);
-
-        assert!(
-            term.epoch > epoch_before,
-            "enough cumulative growth at this cap must eventually cross one page's own \
-             threshold and lose the anchor"
+            "the anchor must outlive every piece, so no id is retired by losing it"
         );
         assert!(
             term.page(floor_before, 1).unwrap().rows.is_empty(),
-            "every id from before the epoch-ending growth must be retired"
+            "every row from before the growth is pruned"
         );
         assert!(
             term.page(top_before, 1).unwrap().rows.is_empty(),
-            "every id from before the epoch-ending growth must be retired, not only the floor"
+            "every row from before the growth is pruned, not only the floor"
         );
         let new_floor = term.oldest_row();
         assert!(
             !term.page(new_floor, 1).unwrap().rows.is_empty(),
-            "the new epoch's own floor must resolve to real content"
+            "the new floor must resolve to real content"
         );
     }
 

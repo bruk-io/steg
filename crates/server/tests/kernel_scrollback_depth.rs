@@ -32,14 +32,17 @@ fn time<T>(mut read: impl FnMut() -> T) -> (Duration, Duration) {
     (times[0], times[8])
 }
 
-/// A terminal with [`HISTORY`] lines of history, each line what `line` makes of its number.
+/// A terminal with a limit of [`HISTORY`] lines, holding the most history it will: the limit and
+/// the page over it that the kernel gives the engine. Each line is what `line` makes of its number.
 fn full(cols: u16, line: impl Fn(u64) -> String) -> Terminal {
     let mut terminal = Terminal::new(cols, SCREEN, usize::try_from(HISTORY).unwrap()).unwrap();
     // The last line's newline leaves one row of the screen blank.
-    for i in 0..HISTORY + u64::from(SCREEN) - 1 {
+    let page = 400 * 1024 / (8 * (u64::from(cols) + 1));
+    for i in 0..HISTORY + page + u64::from(SCREEN) - 1 {
         terminal.write(format!("{}\r\n", line(i)).as_bytes());
     }
-    assert_eq!(history(&terminal), HISTORY);
+    assert_eq!(history(&terminal), HISTORY + page);
+    println!("{cols} columns, history held: {} lines", history(&terminal));
     terminal
 }
 
@@ -128,7 +131,7 @@ fn fifty_thousand_lines_of_history() {
     let coloured_pane = full(120, |i| coloured(120, i));
     let after = resident();
     println!(
-        "memory of one full pane, 120 columns, {HISTORY} lines of history: plain {:.1} MB, \
+        "memory of one full pane, 120 columns, a limit of {HISTORY}: plain {:.1} MB, \
          coloured {:.1} MB",
         megabytes(before, between),
         megabytes(between, after),

@@ -82,8 +82,10 @@ impl Runtime {
             .tree
             .tab_of_pane(id)
             .expect("just restored, and the lock is held");
-        let program = pane_in(&state.tree, id)
-            .and_then(steg_kernel::Pane::program)
+        let pane = pane_in(&state.tree, id).expect("just restored, and the lock is held");
+        let scrollback_limit = pane.scrollback_limit();
+        let program = pane
+            .program()
             .expect("a restored pane has a program")
             .clone();
         let spec = self.launch_spec(
@@ -105,6 +107,7 @@ impl Runtime {
             Arc::clone(&launcher),
             events.clone(),
             self.attach_tick,
+            scrollback_limit,
         )
         .or_else(|error| {
             state
@@ -112,7 +115,15 @@ impl Runtime {
                 .hold_pane_open(id)
                 .expect("just restored, and the lock is held");
             let why = error.to_string();
-            pane::start_unstartable(spec, &why, id, launcher, events, self.attach_tick)
+            pane::start_unstartable(
+                spec,
+                &why,
+                id,
+                launcher,
+                events,
+                self.attach_tick,
+                scrollback_limit,
+            )
         });
         // Only the pane's own thread can fail a second time. The pane is then
         // still in the layout, with nothing to show.

@@ -148,6 +148,10 @@ impl super::Runtime {
             new_pane,
         );
 
+        let scrollback_limit = pane_in(&state.tree, new_pane)
+            .expect("just started this pane's program; the tree still holds it")
+            .scrollback_limit();
+
         match pane::start(
             spec,
             new_pane,
@@ -156,6 +160,7 @@ impl super::Runtime {
                 .clone()
                 .expect("starting a program after this Runtime has been stopped"),
             self.attach_tick,
+            scrollback_limit,
         ) {
             Ok(handle) => {
                 state.panes.insert(new_pane, handle);

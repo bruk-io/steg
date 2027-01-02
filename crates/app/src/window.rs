@@ -8427,6 +8427,7 @@ mod key_bytes_for_model_tests {
     /// varies; every other field is a plain, unexercised default.
     fn model_with(application_cursor_keys: bool) -> Model {
         Model::from_snapshot(Screen {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: Cursor {
                 x: 0,
@@ -8512,6 +8513,7 @@ mod send_pasted_text_tests {
     /// `model_with` uses, duplicated here since it is private to that module's own tests.
     fn model_with_bracketed_paste(bracketed_paste: bool) -> Model {
         Model::from_snapshot(Screen {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: Cursor {
                 x: 0,
@@ -9071,6 +9073,7 @@ mod force_release_every_pane_tests {
     /// an analogous reason.
     pub(super) fn test_attached_state(stream: u32) -> AttachedState {
         let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: Cursor {
                 x: 0,
@@ -9240,6 +9243,7 @@ mod selection_gesture_tests {
 
     pub(super) fn screen(top: u64, rows: Vec<Row>, mouse: Option<MouseMode>) -> Screen {
         Screen {
+            wraps: Vec::new(),
             rows,
             cursor: Cursor {
                 x: 0,
@@ -9586,7 +9590,13 @@ mod selection_gesture_tests {
         let rows = (first..FIRST)
             .map(|offset| (id(offset), line(offset)))
             .collect();
-        apply_page_reply(state, Page { rows });
+        apply_page_reply(
+            state,
+            Page {
+                wraps: Vec::new(),
+                rows,
+            },
+        );
     }
 
     #[test]
@@ -10234,6 +10244,7 @@ mod declare_sizes_for_layout_tests {
     /// declare that happens is never confused with one that would have happened anyway.
     fn test_pane(stream: u32, pane_target: &str) -> AttachedState {
         let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: Cursor {
                 x: 0,
@@ -10526,6 +10537,7 @@ mod reconciliation_cycle_tests {
 
     pub(super) fn test_pane(stream: u32, pane_target: &str) -> AttachedState {
         let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: Cursor {
                 x: 0,
@@ -10587,6 +10599,7 @@ mod reconciliation_cycle_tests {
             stream,
             run: None,
             snapshot: Screen {
+                wraps: Vec::new(),
                 rows: Vec::new(),
                 cursor: Cursor {
                     x: 0,
@@ -15135,6 +15148,7 @@ mod attachment_tests {
             )
         });
         let page = Page {
+            wraps: Vec::new(),
             rows: rows.collect(),
         };
         let page = serde_json::to_value(page).expect("a page serialises");

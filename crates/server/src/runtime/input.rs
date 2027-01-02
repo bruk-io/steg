@@ -468,7 +468,11 @@ fn trim_page_to_budget(page: Page) -> Result<Page, ApiError> {
         used += row_bytes;
         kept.push(row);
     }
-    Ok(Page { rows: kept })
+    // The entries of the dropped rows go with them. The last row kept keeps its own: the
+    // row it runs on into is there to be asked for.
+    let mut wraps = page.wraps;
+    wraps.retain(|(id, _)| kept.last().is_some_and(|(last, _)| id <= last));
+    Ok(Page { rows: kept, wraps })
 }
 
 impl Runtime {
@@ -757,7 +761,10 @@ mod tests {
 
     #[test]
     fn trim_page_to_budget_passes_through_an_empty_page_unchanged() {
-        let page = Page { rows: Vec::new() };
+        let page = Page {
+            wraps: Vec::new(),
+            rows: Vec::new(),
+        };
 
         let trimmed = trim_page_to_budget(page).expect("an empty page is never an error");
 
@@ -775,7 +782,10 @@ mod tests {
             heavy_row(0, 1, 10),
             heavy_row(0, 2, 10),
         ];
-        let page = Page { rows: rows.clone() };
+        let page = Page {
+            wraps: Vec::new(),
+            rows: rows.clone(),
+        };
 
         let trimmed = trim_page_to_budget(page).expect("well under budget is never an error");
 
@@ -813,7 +823,11 @@ mod tests {
             total_untrimmed > PAGE_REPLY_BUDGET,
             "test setup bug: the untrimmed page must actually be over budget"
         );
-        let page = Page { rows: rows.clone() };
+        let wraps: Vec<_> = rows.iter().map(|(id, _)| (*id, 300)).collect();
+        let page = Page {
+            wraps: wraps.clone(),
+            rows: rows.clone(),
+        };
 
         let trimmed = trim_page_to_budget(page).expect("some rows still fit, so this is not Err");
 
@@ -832,6 +846,11 @@ mod tests {
             "what is kept must be the original rows' own front, in order - a contiguous run \
              beginning at the row the caller asked to start at, never a hole and never the \
              wrong end"
+        );
+        assert_eq!(
+            trimmed.wraps,
+            wraps[..trimmed.rows.len()],
+            "the entries of the dropped rows go with them, and the last row kept keeps its own"
         );
         // The real reply path: `Response::Ok(serde_json::to_value(page))`
         // (`page_and_dispatch`, above), not `to_vec(&row)` row by row - so
@@ -874,6 +893,7 @@ mod tests {
             "test setup bug: the one row must actually be over budget on its own, got {one_row_bytes} bytes"
         );
         let page = Page {
+            wraps: Vec::new(),
             rows: vec![one_row],
         };
 

@@ -1553,6 +1553,7 @@ mod tests {
             stream: 7,
             run: None,
             snapshot: steg_sdk::Screen {
+                wraps: Vec::new(),
                 rows: Vec::new(),
                 cursor: steg_sdk::Cursor {
                     x: 0,

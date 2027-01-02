@@ -292,7 +292,13 @@ fn apply_update(held: &mut steg_sdk::Screen, update: ScreenUpdate) {
     match update {
         ScreenUpdate::Unchanged | ScreenUpdate::Ended { .. } => {}
         ScreenUpdate::Full { screen, .. } => *held = screen,
-        ScreenUpdate::Delta { rows, cursor, .. } => {
+        ScreenUpdate::Delta {
+            rows,
+            wraps,
+            cursor,
+            ..
+        } => {
+            held.wraps = wraps;
             for (position, row) in rows {
                 if let Some(slot) = held.rows.get_mut(usize::from(position)) {
                     *slot = row;
@@ -506,6 +512,53 @@ fn pane_page_returns_rows_a_real_program_wrote() {
         lines.iter().any(|line| line == "hello page"),
         "expected a row reading exactly \"hello page\" (the real, written \
          trailing spaces trimmed), got: {lines:?}"
+    );
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
+/// `copy-a-wrapped-line-as-one-line` R9: a client is told which rows wrap by the screen it
+/// holds and by a page, where each is named by its id.
+#[test]
+fn a_page_and_a_screen_say_which_rows_wrap() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+
+    // One line of 100 characters on a pane 80 wide.
+    let pane = new_pane_running(
+        &mut sender_stream,
+        &mut sender_connection,
+        vec!["sh", "-c", "printf '%0100d\\nmarker\\n' 0; cat"],
+    );
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    assert_eq!(attached.snapshot.size.columns(), 80);
+    let mut held = attached.snapshot.clone();
+    wait_for_marker(
+        &mut observer_stream,
+        &mut observer_connection,
+        &mut held,
+        attached.stream,
+        "marker",
+        Duration::from_secs(15),
+    );
+    assert_eq!(held.wraps, [(0, 80)]);
+
+    let response = page(&mut sender_stream, &mut sender_connection, &pane, 0, 0, 100);
+    let Response::Ok(value) = response else {
+        panic!("pane.page failed: {response:?}")
+    };
+    let decoded: Page = serde_json::from_value(value).expect("pane.page's reply is a Page");
+    assert_eq!(
+        decoded.wraps,
+        [(
+            RowId {
+                epoch: 0,
+                offset: 0
+            },
+            80
+        )]
     );
 
     close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);

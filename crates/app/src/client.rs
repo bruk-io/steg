@@ -2224,7 +2224,10 @@ mod tests {
     }
 
     fn sample_page(rows: Vec<(RowId, steg_sdk::Row)>) -> Page {
-        Page { rows }
+        Page {
+            wraps: Vec::new(),
+            rows,
+        }
     }
 
     fn sample_row(text: &str) -> steg_sdk::Row {
@@ -2888,6 +2891,7 @@ mod tests {
             stream: 9,
             run: None,
             snapshot: steg_sdk::Screen {
+                wraps: Vec::new(),
                 rows: Vec::new(),
                 cursor: steg_sdk::Cursor {
                     x: 0,

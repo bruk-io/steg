@@ -4,6 +4,11 @@
 //! Such a screen goes out in parts, each an update every client already applies: a `Full` whose
 //! later rows are still blank, then `Delta`s that fill them in. All the parts of one update carry
 //! the same `seq`.
+//!
+//! Each part lists the wrapping rows that may be joined with what its receiver then holds
+//! ([`wraps_beside`]), so the last part has them all.
+
+use std::collections::BTreeSet;
 
 use steg_sdk::{Row, Screen, ScreenUpdate};
 
@@ -36,14 +41,16 @@ pub(crate) fn payloads(update: &ScreenUpdate, knows_size: bool, limit: usize) ->
                     seq: *seq,
                 };
                 let room = limit.saturating_sub(encoded(&empty).len());
-                let (screen, rest) = fill(screen.clone(), room);
+                let (mut screen, rest) = fill(screen.clone(), room);
+                screen.wraps = wraps_without(&screen.wraps, &rest);
                 (
                     Some(encoded(&ScreenUpdate::Full { screen, seq: *seq })),
                     rest,
                 )
             };
-            let delta = |rows| ScreenUpdate::Delta {
+            let delta = |rows, wraps| ScreenUpdate::Delta {
                 rows,
+                wraps,
                 cursor: screen.cursor,
                 mouse: screen.mouse,
                 bracketed_paste: screen.bracketed_paste,
@@ -56,11 +63,12 @@ pub(crate) fn payloads(update: &ScreenUpdate, knows_size: bool, limit: usize) ->
             };
             first
                 .into_iter()
-                .chain(deltas(rest, limit, delta))
+                .chain(deltas(rest, &screen.wraps, limit, delta))
                 .collect()
         }
         ScreenUpdate::Delta {
             rows,
+            wraps,
             cursor,
             mouse,
             bracketed_paste,
@@ -70,17 +78,20 @@ pub(crate) fn payloads(update: &ScreenUpdate, knows_size: bool, limit: usize) ->
             top_row,
             oldest_row,
             seq,
-        } => deltas(rows.clone(), limit, |rows| ScreenUpdate::Delta {
-            rows,
-            cursor: *cursor,
-            mouse: *mouse,
-            bracketed_paste: *bracketed_paste,
-            application_cursor_keys: *application_cursor_keys,
-            disambiguate_keys: *disambiguate_keys,
-            alternate_screen: *alternate_screen,
-            top_row: *top_row,
-            oldest_row: *oldest_row,
-            seq: *seq,
+        } => deltas(rows.clone(), wraps, limit, |rows, wraps| {
+            ScreenUpdate::Delta {
+                rows,
+                wraps,
+                cursor: *cursor,
+                mouse: *mouse,
+                bracketed_paste: *bracketed_paste,
+                application_cursor_keys: *application_cursor_keys,
+                disambiguate_keys: *disambiguate_keys,
+                alternate_screen: *alternate_screen,
+                top_row: *top_row,
+                oldest_row: *oldest_row,
+                seq: *seq,
+            }
         }),
         // A few dozen bytes each: they always fit.
         ScreenUpdate::Unchanged | ScreenUpdate::Ended { .. } => vec![whole],
@@ -94,8 +105,27 @@ pub(crate) fn screen_within(screen: Screen, limit: usize) -> (Screen, bool) {
         return (screen, false);
     }
     let room = limit.saturating_sub(screen_size(&without_rows(&screen)));
-    let (screen, rest) = fill(screen, room);
+    let (mut screen, rest) = fill(screen, room);
+    screen.wraps = wraps_without(&screen.wraps, &rest);
     (screen, !rest.is_empty())
+}
+
+/// The entries of `wraps` that may go with a payload after which the receiver does not yet
+/// hold the rows `blank` names: they are to come in a later part, or are too large for any
+/// frame. An entry joins its row onto the next, so neither of the two may be one of those
+/// (`copy-a-wrapped-line-as-one-line` R6).
+fn wraps_beside(wraps: &[(u16, u16)], blank: impl Fn(u16) -> bool) -> Vec<(u16, u16)> {
+    wraps
+        .iter()
+        .copied()
+        .filter(|&(row, _)| !blank(row) && !row.checked_add(1).is_some_and(&blank))
+        .collect()
+}
+
+/// [`wraps_beside`] for a screen that `rest` was cut from.
+fn wraps_without(wraps: &[(u16, u16)], rest: &[(u16, Row)]) -> Vec<(u16, u16)> {
+    let cut: BTreeSet<u16> = rest.iter().map(|(row, _)| *row).collect();
+    wraps_beside(wraps, |row| cut.contains(&row))
 }
 
 fn encoded(update: &ScreenUpdate) -> Vec<u8> {
@@ -122,6 +152,7 @@ fn numbered(rows: Vec<Row>) -> Vec<(u16, Row)> {
 fn without_rows(screen: &Screen) -> Screen {
     Screen {
         rows: vec![Row::new(); screen.rows.len()],
+        wraps: screen.wraps.clone(),
         cursor: screen.cursor,
         size: screen.size,
         mouse: screen.mouse,
@@ -149,33 +180,50 @@ fn fill(mut screen: Screen, mut room: usize) -> (Screen, Vec<(u16, Row)>) {
     (screen, rest)
 }
 
-/// Encodes `rows` as as few of `delta`'s updates as `limit` allows, in order.
+/// Encodes `rows` as as few of `delta`'s updates as `limit` allows, in order, each with what
+/// of `wraps` may go with it.
 fn deltas(
     rows: Vec<(u16, Row)>,
+    wraps: &[(u16, u16)],
     limit: usize,
-    delta: impl Fn(Vec<(u16, Row)>) -> ScreenUpdate,
+    delta: impl Fn(Vec<(u16, Row)>, Vec<(u16, u16)>) -> ScreenUpdate,
 ) -> Vec<Vec<u8>> {
-    let room = limit.saturating_sub(encoded(&delta(Vec::new())).len());
+    // Room is measured beside the whole list, which no part's own is longer than.
+    let room = limit.saturating_sub(encoded(&delta(Vec::new(), wraps.to_vec())).len());
+    let mut unsent: BTreeSet<u16> = rows.iter().map(|(row, _)| *row).collect();
+    let mut too_large = BTreeSet::new();
     let mut parts = Vec::new();
     let mut part = Vec::new();
     let mut used = 0;
     for mut row in rows {
         let mut cost = row_size(&row.1) + NUMBERING;
         if cost > room {
+            too_large.insert(row.0);
             row.1 = Row::new();
             cost = BLANK_ROW + NUMBERING;
         }
         if used + cost > room && !part.is_empty() {
-            parts.push(encoded(&delta(std::mem::take(&mut part))));
+            parts.push(std::mem::take(&mut part));
             used = 0;
         }
         used += cost;
         part.push(row);
     }
     if !part.is_empty() {
-        parts.push(encoded(&delta(part)));
+        parts.push(part);
     }
     parts
+        .into_iter()
+        .map(|part| {
+            for (row, _) in &part {
+                unsent.remove(row);
+            }
+            let wraps = wraps_beside(wraps, |row| {
+                unsent.contains(&row) || too_large.contains(&row)
+            });
+            encoded(&delta(part, wraps))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -273,6 +321,7 @@ mod tests {
         let screen = colourful();
         let limit = serde_json::to_vec(&screen).unwrap().len() / 3;
         let delta = ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: super::numbered(screen.rows.clone()),
             cursor: screen.cursor,
             mouse: screen.mouse,
@@ -313,5 +362,107 @@ mod tests {
         assert!(cut.rows[11].is_empty());
 
         assert_eq!(screen_within(screen.clone(), usize::MAX), (screen, false));
+    }
+
+    /// 40 columns by 12 rows, every row but the last running on into the next.
+    fn wrapped() -> Screen {
+        let mut screen = colourful();
+        screen.wraps = (0..11).map(|row| (row, 40)).collect();
+        screen
+    }
+
+    fn rows_listed(wraps: &[(u16, u16)]) -> Vec<u16> {
+        wraps.iter().map(|(row, _)| *row).collect()
+    }
+
+    /// Checks each update's list against what a client holds once it has applied it, when
+    /// its rows not yet sent are `held`'s, and returns the last list.
+    fn lists_join_only_sent_rows(held: &Screen, updates: &[ScreenUpdate]) -> Vec<u16> {
+        let mut sent = vec![false; held.rows.len()];
+        let mut last = Vec::new();
+        for update in updates {
+            let wraps = match update {
+                ScreenUpdate::Full { screen, .. } => {
+                    for (index, row) in screen.rows.iter().enumerate() {
+                        sent[index] = !row.is_empty();
+                    }
+                    &screen.wraps
+                }
+                ScreenUpdate::Delta { rows, wraps, .. } => {
+                    for (index, row) in rows {
+                        sent[usize::from(*index)] = !row.is_empty();
+                    }
+                    wraps
+                }
+                ScreenUpdate::Unchanged | ScreenUpdate::Ended { .. } => panic!("no screen"),
+            };
+            last = rows_listed(wraps);
+            let joinable: Vec<u16> = (0..11)
+                .filter(|&row| sent[usize::from(row)] && sent[usize::from(row) + 1])
+                .collect();
+            assert_eq!(last, joinable);
+        }
+        last
+    }
+
+    #[test]
+    fn no_part_of_a_full_screen_joins_onto_a_row_not_yet_sent() {
+        let screen = wrapped();
+        let limit = serde_json::to_vec(&screen).unwrap().len() / 3;
+        // A client that knows the size holds old rows, which are no better to join onto.
+        for knows_size in [false, true] {
+            let sent = payloads(&full(screen.clone()), knows_size, limit);
+            let updates = decoded(&sent, limit);
+            assert!(updates.len() > 2);
+            let last = lists_join_only_sent_rows(&screen, &updates);
+            assert_eq!(last, (0..11).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn no_part_of_a_delta_joins_onto_a_row_not_yet_sent() {
+        let screen = wrapped();
+        let limit = serde_json::to_vec(&screen).unwrap().len() / 3;
+        let delta = ScreenUpdate::Delta {
+            rows: super::numbered(screen.rows.clone()),
+            wraps: screen.wraps.clone(),
+            cursor: screen.cursor,
+            mouse: screen.mouse,
+            bracketed_paste: screen.bracketed_paste,
+            application_cursor_keys: screen.application_cursor_keys,
+            disambiguate_keys: screen.disambiguate_keys,
+            alternate_screen: screen.alternate_screen,
+            top_row: screen.top_row,
+            oldest_row: screen.oldest_row,
+            seq: 7,
+        };
+        let updates = decoded(&payloads(&delta, true, limit), limit);
+        assert!(updates.len() > 2);
+        lists_join_only_sent_rows(&screen, &updates);
+    }
+
+    #[test]
+    fn a_row_sent_blank_takes_its_own_entry_and_the_one_above() {
+        let mut screen = wrapped();
+        let limit = serde_json::to_vec(&screen.rows[0]).unwrap().len() + 1_000;
+        let mut wide = screen.rows[3].clone();
+        wide.extend(screen.rows[4].clone());
+        screen.rows[3] = wide;
+        for knows_size in [false, true] {
+            let sent = payloads(&full(screen.clone()), knows_size, limit);
+            let updates = decoded(&sent, limit);
+            let last = lists_join_only_sent_rows(&screen, &updates);
+            assert_eq!(last, [0, 1, 4, 5, 6, 7, 8, 9, 10]);
+        }
+    }
+
+    #[test]
+    fn an_attach_snapshot_cut_short_joins_no_row_it_left_blank() {
+        let screen = wrapped();
+        let limit = serde_json::to_vec(&screen).unwrap().len() / 2;
+        let (cut, _) = screen_within(screen, limit);
+        let blank = cut.rows.iter().position(Vec::is_empty).unwrap();
+        let expected: Vec<u16> = (0..u16::try_from(blank).unwrap() - 1).collect();
+        assert_eq!(rows_listed(&cut.wraps), expected);
     }
 }

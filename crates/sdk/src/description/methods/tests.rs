@@ -468,6 +468,7 @@ fn pane_attachs_stream_id_field_names_a_real_field_of_its_own_reply() {
     let sample = PaneAttached {
         stream: 1,
         snapshot: Screen {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: crate::screen::Cursor {
                 x: 0,

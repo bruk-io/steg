@@ -122,6 +122,22 @@ decides it.
 - A screen or update without the field reads as false, so the protocol's version does not
   change. A client that does not know the field ignores it.
 
+### Which rows wrap
+
+- A row wraps when its text ran on into the next row at the right edge. A screen, a `Delta` and a
+  `pane.page` reply each have a field `wraps`, listing only the rows that wrap, each with the number
+  of columns its line runs to: the pane's width, or one column short of it before a wide character
+  that did not fit. Every cell up to there that the row's runs do not reach is one space of the
+  line. `Row` itself does not say.
+- A screen and a `Delta` name a row by its position from the top: `[[0, 80]]`. A page names it by
+  its `RowId`: `[[{"epoch":0,"offset":7}, 80]]`.
+- A `Delta` lists every wrapping row of the screen, not only the rows it carries, and replaces the
+  client's list. A change to the list alone is sent.
+- A page lists only its own rows. The entry of its last row says that it runs on into the row after
+  the page. A page trimmed to fit a reply drops the entries of the rows it drops.
+- An empty list is not sent, and a server too old to say sends none: no row is then joined. The
+  protocol's version does not change.
+
 ### A screen too large for one frame
 
 - One frame holds 8 MiB (decision-2, section 3), and a large window full of differently coloured
@@ -132,6 +148,10 @@ decides it.
 - The snapshot in an attach reply is cut the same way, and the rest follows once the attachment is
   armed, without waiting for anything to change.
 - A row too large for a frame of its own is sent blank.
+- A part's `wraps` leaves out the entry of row `i` while row `i` or row `i + 1` is blank because
+  it is still to come in a later part, or because it was too large for any frame. This holds for a
+  client that already has the size, whose rows not yet sent are old ones, and for the snapshot in
+  an attach reply. The last part has every entry except those touching a row too large to send.
 - A reply that would be too large, such as a capture of a very wide pane's whole scrollback, is an
   error that says so.
 

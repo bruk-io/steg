@@ -1,0 +1,31 @@
+# A program copies with OSC 52, and `cmd-v` pastes it back (`a-program-copies-to-clipboard`
+# task 4).
+#
+# `program`: once it is sent a line, prints an OSC 52 sequence whose text is two lines,
+# `copied by a program` and `héllo 漢字 → ok`, in base64. The line is waited for because the
+# server drops a copy made before anything views the pane. It then prints back whatever it is
+# sent, with `|` where a line ended, as `select-text.toml` does. The clipboard is gpui's test
+# platform's, a value in memory.
+program = ["sh", "-c", "stty -icanon -echo -icrnl; printf '\\033[2 q'; cd /tmp; echo 'press return to copy'; head -n 1 >/dev/null 2>&1; printf '\\033]52;c;Y29waWVkIGJ5IGEgcHJvZ3JhbQpow6lsbG8g5ryi5a2XIOKGkiBvaw==\\007'; echo 'copied'; exec perl -e 'while (sysread(STDIN, my $in, 4096)) { $in =~ s/\\r/|\\n/g; syswrite(STDOUT, $in); }'"]
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+pane_input = "\n"
+
+[[step]]
+wait_ms = 300
+
+# Brackets mark where the paste starts and ends.
+[[step]]
+pane_input = "pasted ["
+
+[[step]]
+key = "cmd-v"
+
+[[step]]
+pane_input = "]\n"
+
+[[step]]
+wait_ms = 300
